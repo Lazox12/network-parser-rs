@@ -17,7 +17,10 @@ enum Type{
     Int(u8),
     Bool,
     USize,
-    Vec(Option<syn::Expr>), // expression for the size in bytes
+    Vec {
+        inner: Box<Type>,
+        size: Option<syn::Expr>,
+    },
     CStr(()),
     Slice(u8),
     Optional(OptionType), // field defined behind if condition
@@ -106,21 +109,21 @@ impl ToTokens for Type {
         match self {
             Type::Bool => { tokens.extend(quote!(bool)); }
             Type::USize => { tokens.extend(quote!(usize)); }
-            Type::UInt(bits) | Type::Int(bits) => {
+            Type::UInt(bits) => {
                 let rust_ty = if *bits <= 8 { quote!(u8) }
                     else if *bits <= 16 { quote!(u16) }
                     else if *bits <= 32 { quote!(u32) }
-                    else { quote!(u64) };
-
-                if matches!(self, Type::Int(_)) {
-                    let signed_ty = if *bits <= 8 { quote!(i8) }
-                        else if *bits <= 16 { quote!(i16) }
-                        else if *bits <= 32 { quote!(i32) }
-                        else { quote!(i64) };
-                    tokens.extend(signed_ty);
-                } else {
-                    tokens.extend(rust_ty);
-                }
+                    else if *bits <= 64 { quote!(u64) }
+                    else { quote!(u128) };
+                tokens.extend(rust_ty);
+            }
+            Type::Int(bits) => {
+                let signed_ty = if *bits <= 8 { quote!(i8) }
+                    else if *bits <= 16 { quote!(i16) }
+                    else if *bits <= 32 { quote!(i32) }
+                    else if *bits <= 64 { quote!(i64) }
+                    else { quote!(i128) };
+                tokens.extend(signed_ty);
             }
             Type::Box(inner) => {
                 let inner_tokens = quote!(#inner);
@@ -129,7 +132,10 @@ impl ToTokens for Type {
             Type::Exclude(inner) => {
                 inner.to_tokens(tokens);
             }
-            Type::Vec(_) => { tokens.extend(quote!(alloc::vec::Vec<u8>)); }
+            Type::Vec { inner, .. } => {
+                let inner_tokens = quote!(#inner);
+                tokens.extend(quote!(alloc::vec::Vec<#inner_tokens>));
+            }
             Type::CStr(_) => { tokens.extend(quote!(alloc::ffi::CString)); }
             Type::Slice(len) => {
                 let len_lit = proc_macro2::Literal::u8_unsuffixed(*len);
@@ -165,7 +171,7 @@ impl SyntaxTree {
                     writes.push(quote! {
                         let mut remaining = #amount;
                         while remaining > 0 {
-                            let step = if remaining > 64 { 64 } else { remaining };
+                            let step = if remaining > 128 { 128 } else { remaining };
                             write_bits(&mut buffer, &mut bit_offset, step, 0);
                             remaining -= step;
                         }
@@ -210,7 +216,7 @@ impl SyntaxTree {
                                 block_writes.push(quote! {
                                     let mut remaining = #amount;
                                     while remaining > 0 {
-                                        let step = if remaining > 64 { 64 } else { remaining };
+                                        let step = if remaining > 128 { 128 } else { remaining };
                                         write_bits(&mut buffer, &mut bit_offset, step, 0);
                                         remaining -= step;
                                     }
@@ -222,7 +228,7 @@ impl SyntaxTree {
                     
                     let condition_wrapper = quote! {
                         {
-                            let #peek_ident = |bits: usize| -> u64 {
+                            let #peek_ident = |bits: usize| -> u128 {
                                 let mut temp_offset = bit_offset;
                                 read_bits(data, &mut temp_offset, bits).unwrap_or(0)
                             };
@@ -264,7 +270,7 @@ impl SyntaxTree {
                     // Create a local alias for macro logic which uses `bit_offset`
                     let mut bit_offset = *bit_offset_ref;
                     
-                    let read_bits = |data: &[u8], bit_offset: &mut usize, bits: usize| -> core::result::Result<u64, &'static str> {
+                    let read_bits = |data: &[u8], bit_offset: &mut usize, bits: usize| -> core::result::Result<u128, &'static str> {
                         if *bit_offset + bits > data.len() * 8 {
                             return Err("EOF");
                         }
@@ -272,32 +278,37 @@ impl SyntaxTree {
                             let byte_idx = *bit_offset / 8;
                             if bits == 8 {
                                 *bit_offset += 8;
-                                return Ok(data[byte_idx] as u64);
+                                return Ok(data[byte_idx] as u128);
                             } else if bits == 16 {
                                 *bit_offset += 16;
                                 let mut buf = [0u8; 2];
                                 buf.copy_from_slice(&data[byte_idx..byte_idx+2]);
-                                return Ok(u16::from_be_bytes(buf) as u64);
+                                return Ok(u16::from_be_bytes(buf) as u128);
                             } else if bits == 32 {
                                 *bit_offset += 32;
                                 let mut buf = [0u8; 4];
                                 buf.copy_from_slice(&data[byte_idx..byte_idx+4]);
-                                return Ok(u32::from_be_bytes(buf) as u64);
+                                return Ok(u32::from_be_bytes(buf) as u128);
                             } else if bits == 64 {
                                 *bit_offset += 64;
                                 let mut buf = [0u8; 8];
                                 buf.copy_from_slice(&data[byte_idx..byte_idx+8]);
-                                return Ok(u64::from_be_bytes(buf) as u64);
+                                return Ok(u64::from_be_bytes(buf) as u128);
+                            } else if bits == 128 {
+                                *bit_offset += 128;
+                                let mut buf = [0u8; 16];
+                                buf.copy_from_slice(&data[byte_idx..byte_idx+16]);
+                                return Ok(u128::from_be_bytes(buf));
                             }
                         }
                         
-                        let mut val: u64 = 0;
+                        let mut val: u128 = 0;
                         for i in 0..bits {
                             let current_bit = *bit_offset + i;
                             let byte_idx = current_bit / 8;
                             let bit_idx = 7 - (current_bit % 8);
                             let bit = (data[byte_idx] >> bit_idx) & 1;
-                            val = (val << 1) | (bit as u64);
+                            val = (val << 1) | (bit as u128);
                         }
                         *bit_offset += bits;
                         Ok(val)
@@ -318,7 +329,7 @@ impl SyntaxTree {
                 fn write_bits(&self, mut buffer: &mut alloc::vec::Vec<u8>, mut bit_offset_ref: &mut usize) {
                     let mut bit_offset = *bit_offset_ref;
                     
-                    let mut write_bits = |buffer: &mut alloc::vec::Vec<u8>, bit_offset: &mut usize, bits: usize, val: u64| {
+                    let mut write_bits = |buffer: &mut alloc::vec::Vec<u8>, bit_offset: &mut usize, bits: usize, val: u128| {
                         if *bit_offset % 8 == 0 {
                             let byte_idx = *bit_offset / 8;
                             if bits == 8 {
@@ -338,8 +349,13 @@ impl SyntaxTree {
                                 return;
                             } else if bits == 64 {
                                 while buffer.len() <= byte_idx + 7 { buffer.push(0); }
-                                buffer[byte_idx..byte_idx+8].copy_from_slice(&val.to_be_bytes());
+                                buffer[byte_idx..byte_idx+8].copy_from_slice(&(val as u64).to_be_bytes());
                                 *bit_offset += 64;
+                                return;
+                            } else if bits == 128 {
+                                while buffer.len() <= byte_idx + 15 { buffer.push(0); }
+                                buffer[byte_idx..byte_idx+16].copy_from_slice(&val.to_be_bytes());
+                                *bit_offset += 128;
                                 return;
                             }
                         }
@@ -381,7 +397,8 @@ impl Type {
                 let rust_ty = if *bits <= 8 { quote!(u8) }
                     else if *bits <= 16 { quote!(u16) }
                     else if *bits <= 32 { quote!(u32) }
-                    else { quote!(u64) };
+                    else if *bits <= 64 { quote!(u64) }
+                    else { quote!(u128) };
 
                 quote! {
                     let #ident = read_bits(&data, &mut bit_offset, #bits_lit as usize)? as #rust_ty;
@@ -403,16 +420,25 @@ impl Type {
                 let rust_ty = if *bits <= 8 { quote!(i8) }
                     else if *bits <= 16 { quote!(i16) }
                     else if *bits <= 32 { quote!(i32) }
-                    else { quote!(i64) };
+                    else if *bits <= 64 { quote!(i64) }
+                    else { quote!(i128) };
 
-                quote! {
-                    let raw = read_bits(&data, &mut bit_offset, #bits_lit as usize)?;
-                    let sign_extend = if (raw & (1 << (#bits_lit - 1))) != 0 {
-                        !0u64 << #bits_lit
-                    } else {
-                        0
-                    };
-                    let #ident = (raw | sign_extend) as #rust_ty;
+                if *bits == 128 {
+                    quote! {
+                        let #ident = read_bits(&data, &mut bit_offset, 128)? as i128;
+                    }
+                } else {
+                    quote! {
+                        let #ident = {
+                            let raw = read_bits(&data, &mut bit_offset, #bits_lit as usize)?;
+                            let sign_extend = if (raw & (1u128 << (#bits_lit - 1))) != 0 {
+                                !0u128 << #bits_lit
+                            } else {
+                                0u128
+                            };
+                            (raw | sign_extend) as #rust_ty
+                        };
+                    }
                 }
             }
             Type::Slice(len) => {
@@ -426,22 +452,52 @@ impl Type {
                     bit_offset += (#len_lit as usize) * 8;
                 }
             }
-            Type::Vec(size_opt) => {
-                if let Some(size_expr) = size_opt {
-                    quote! {
-                        if bit_offset % 8 != 0 { return Err("Unaligned byte read for Vec"); }
-                        let byte_offset = bit_offset / 8;
-                        let len = (#size_expr) as usize;
-                        if byte_offset + len > data.len() { return Err("EOF"); }
-                        let #ident = data[byte_offset .. byte_offset + len].to_vec();
-                        bit_offset += len * 8;
+            Type::Vec { inner, size } => {
+                let is_u8 = matches!(**inner, Type::UInt(8));
+                if is_u8 {
+                    if let Some(size_expr) = size {
+                        quote! {
+                            if bit_offset % 8 != 0 { return Err("Unaligned byte read for Vec"); }
+                            let byte_offset = bit_offset / 8;
+                            let len = (#size_expr) as usize;
+                            if byte_offset + len > data.len() { return Err("EOF"); }
+                            let #ident = data[byte_offset .. byte_offset + len].to_vec();
+                            bit_offset += len * 8;
+                        }
+                    } else {
+                        quote! {
+                            if bit_offset % 8 != 0 { return Err("Unaligned byte read for Vec"); }
+                            let byte_offset = bit_offset / 8;
+                            let #ident = data[byte_offset..].to_vec();
+                            bit_offset = data.len() * 8;
+                        }
                     }
                 } else {
-                    quote! {
-                        if bit_offset % 8 != 0 { return Err("Unaligned byte read for Vec"); }
-                        let byte_offset = bit_offset / 8;
-                        let #ident = data[byte_offset..].to_vec();
-                        bit_offset = data.len() * 8;
+                    let elem_ident = Ident::new(&format!("{}_elem", ident), proc_macro2::Span::call_site());
+                    let elem_parse = inner.generate_parse_code(&elem_ident);
+                    if let Some(size_expr) = size {
+                        let len_ident = Ident::new(&format!("{}_len", ident), proc_macro2::Span::call_site());
+                        quote! {
+                            let #len_ident = (#size_expr) as usize;
+                            let mut #ident = alloc::vec::Vec::with_capacity(#len_ident);
+                            for _ in 0..#len_ident {
+                                #elem_parse
+                                #ident.push(#elem_ident);
+                            }
+                        }
+                    } else {
+                        let prev_offset_ident = Ident::new(&format!("{}_prev_offset", ident), proc_macro2::Span::call_site());
+                        quote! {
+                            let mut #ident = alloc::vec::Vec::new();
+                            while bit_offset < data.len() * 8 {
+                                let #prev_offset_ident = bit_offset;
+                                #elem_parse
+                                #ident.push(#elem_ident);
+                                if bit_offset <= #prev_offset_ident {
+                                    return Err("Zero-bit read in Vec iteration (infinite loop detected)");
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -469,7 +525,7 @@ impl Type {
                 quote! {
                     let #ident = {
                         let condition_result = {
-                            let #peek_ident = |bits: usize| -> u64 {
+                            let #peek_ident = |bits: usize| -> u128 {
                                 let mut temp_offset = bit_offset;
                                 read_bits(data, &mut temp_offset, bits).unwrap_or(0)
                             };
@@ -512,14 +568,22 @@ impl Type {
             Type::UInt(bits) => {
                 let bits_lit = proc_macro2::Literal::u8_unsuffixed(*bits);
                 quote! {
-                    write_bits(&mut buffer, &mut bit_offset, #bits_lit as usize, (#accessor) as u64);
+                    write_bits(&mut buffer, &mut bit_offset, #bits_lit as usize, (#accessor) as u128);
                 }
             }
             Type::Int(bits) => {
                 let bits_lit = proc_macro2::Literal::u8_unsuffixed(*bits);
-                quote! {
-                    let val = ((#accessor) as u64) & ((1 << #bits_lit) - 1);
-                    write_bits(&mut buffer, &mut bit_offset, #bits_lit as usize, val);
+                if *bits == 128 {
+                    quote! {
+                        write_bits(&mut buffer, &mut bit_offset, 128, (#accessor) as u128);
+                    }
+                } else {
+                    quote! {
+                        {
+                            let val = ((#accessor) as u128) & ((1u128 << #bits_lit) - 1);
+                            write_bits(&mut buffer, &mut bit_offset, #bits_lit as usize, val);
+                        }
+                    }
                 }
             }
             Type::Bool => {
@@ -530,7 +594,7 @@ impl Type {
             Type::USize => {
                 quote! {
                     let bits = core::mem::size_of::<usize>() * 8;
-                    write_bits(&mut buffer, &mut bit_offset, bits, (#accessor) as u64);
+                    write_bits(&mut buffer, &mut bit_offset, bits, (#accessor) as u128);
                 }
             }
             Type::Slice(len) => {
@@ -538,7 +602,7 @@ impl Type {
                 quote! {
                     if bit_offset % 8 != 0 {
                         for &b in (#accessor).iter() {
-                            write_bits(&mut buffer, &mut bit_offset, 8, b as u64);
+                            write_bits(&mut buffer, &mut bit_offset, 8, b as u128);
                         }
                     } else {
                         buffer.extend_from_slice(&(#accessor));
@@ -546,15 +610,25 @@ impl Type {
                     }
                 }
             }
-            Type::Vec(_) => {
-                quote! {
-                    if bit_offset % 8 != 0 {
-                        for &b in (#accessor).iter() {
-                            write_bits(&mut buffer, &mut bit_offset, 8, b as u64);
+            Type::Vec { inner, .. } => {
+                let is_u8 = matches!(**inner, Type::UInt(8));
+                if is_u8 {
+                    quote! {
+                        if bit_offset % 8 != 0 {
+                            for &b in (#accessor).iter() {
+                                write_bits(&mut buffer, &mut bit_offset, 8, b as u128);
+                            }
+                        } else {
+                            buffer.extend_from_slice(&(#accessor));
+                            bit_offset += (#accessor).len() * 8;
                         }
-                    } else {
-                        buffer.extend_from_slice(&(#accessor));
-                        bit_offset += (#accessor).len() * 8;
+                    }
+                } else {
+                    let elem_write = inner.generate_write_code(&quote!((*item)));
+                    quote! {
+                        for item in (#accessor).iter() {
+                            #elem_write
+                        }
                     }
                 }
             }
@@ -563,7 +637,7 @@ impl Type {
                     let bytes = (#accessor).as_bytes_with_nul();
                     if bit_offset % 8 != 0 {
                         for &b in bytes.iter() {
-                            write_bits(&mut buffer, &mut bit_offset, 8, b as u64);
+                            write_bits(&mut buffer, &mut bit_offset, 8, b as u128);
                         }
                     } else {
                         buffer.extend_from_slice(bytes);
@@ -627,11 +701,17 @@ impl Parse for Type {
                 return Ok(Type::USize);
             } else if ident_str.starts_with('u') && ident_str.len() > 1 {
                 if let Ok(num) = ident_str[1..].parse::<u8>() {
+                    if num == 0 || num > 128 {
+                        return Err(syn::Error::new(ident.span(), "Unsupported unsigned integer bit width (must be 1..=128)"));
+                    }
                     input.parse::<Ident>()?; // advance
                     return Ok(Type::UInt(num));
                 }
             } else if ident_str.starts_with('i') && ident_str.len() > 1 {
                 if let Ok(num) = ident_str[1..].parse::<u8>() {
+                    if num == 0 || num > 128 {
+                        return Err(syn::Error::new(ident.span(), "Unsupported signed integer bit width (must be 1..=128)"));
+                    }
                     input.parse::<Ident>()?; // advance
                     return Ok(Type::Int(num));
                 }
@@ -639,14 +719,14 @@ impl Parse for Type {
 
             if ident_str == "Vec" {
                 input.parse::<Ident>()?; // advance
-                if input.peek(syn::token::Lt) {
+                let inner_ty = if input.peek(syn::token::Lt) {
                     input.parse::<syn::Token![<]>()?;
-                    let inner_ty: Ident = input.parse()?;
-                    if inner_ty.to_string() != "u8" {
-                        return Err(syn::Error::new(inner_ty.span(), "Only u8 is supported in Vec"));
-                    }
+                    let ty: Type = input.parse()?;
                     input.parse::<syn::Token![>]>()?;
-                }
+                    ty
+                } else {
+                    Type::UInt(8)
+                };
                 
                 let mut size_field = None;
                 if input.peek(syn::Token![;]) {
@@ -654,7 +734,10 @@ impl Parse for Type {
                     let expr: Expr = input.parse()?;
                     size_field = Some(expr);
                 }
-                return Ok(Type::Vec(size_field));
+                return Ok(Type::Vec {
+                    inner: Box::new(inner_ty),
+                    size: size_field,
+                });
             } else if ident_str == "Option" {
                 input.parse::<Ident>()?; // advance
                 input.parse::<syn::Token![<]>()?;
@@ -847,12 +930,12 @@ fn validate_unsized_vecs(rows: &[Row]) -> syn::Result<()> {
             Type::Exclude(_) => {
                 // Excluded fields do not consume bytes from the packet, so they are allowed after an unsized Vec
             }
-            Type::Vec(None) => {
+            Type::Vec { size: None, .. } => {
                 if let Some(prev) = unsized_vec_ident {
                     return Err(syn::Error::new(
                         ident.span(),
                         format!(
-                            "Cannot define unsized `Vec<u8>` field `{}` because field `{}` is already an unsized `Vec<u8>`. Only one `Vec<u8>` of unspecified size is allowed per struct.",
+                            "Cannot define unsized `Vec` field `{}` because field `{}` is already an unsized `Vec`. Only one `Vec` of unspecified size is allowed per struct.",
                             ident, prev
                         ),
                     ));
@@ -864,7 +947,7 @@ fn validate_unsized_vecs(rows: &[Row]) -> syn::Result<()> {
                     return Err(syn::Error::new(
                         ident.span(),
                         format!(
-                            "Field `{}` cannot follow unsized `Vec<u8>` field `{}`. A `Vec<u8>` of unspecified size consumes all remaining data and must be the last parseable field in the struct.",
+                            "Field `{}` cannot follow unsized `Vec` field `{}`. A `Vec` of unspecified size consumes all remaining data and must be the last parseable field in the struct.",
                             ident, prev
                         ),
                     ));
@@ -887,7 +970,7 @@ fn validate_unsized_vecs(rows: &[Row]) -> syn::Result<()> {
                     return Err(syn::Error::new(
                         span,
                         format!(
-                            "`consume` directive cannot follow unsized `Vec<u8>` field `{}`.",
+                            "`consume` directive cannot follow unsized `Vec` field `{}`.",
                             prev
                         ),
                     ));
@@ -907,7 +990,7 @@ fn validate_unsized_vecs(rows: &[Row]) -> syn::Result<()> {
                                 return Err(syn::Error::new(
                                     span,
                                     format!(
-                                        "`consume` directive cannot follow unsized `Vec<u8>` field `{}`.",
+                                        "`consume` directive cannot follow unsized `Vec` field `{}`.",
                                         prev
                                     ),
                                 ));
@@ -1170,7 +1253,7 @@ pub fn make_enum(input: TokenStream) -> TokenStream {
 
     let attrs = &parsed.attrs;
     
-    let (from_repr_impl, into_repr_impl) = if matches!(repr_type, Type::Vec(_)) {
+    let (from_repr_impl, into_repr_impl) = if matches!(repr_type, Type::Vec { .. }) {
         (quote! {}, quote! {})
     } else {
         (
@@ -1205,7 +1288,7 @@ pub fn make_enum(input: TokenStream) -> TokenStream {
         impl<'a> network_parser_rs::NetworkParse<'a> for #enum_name {
             fn parse_bits(data: &[u8], bit_offset_ref: &mut usize) -> core::result::Result<Self, &'static str> {
                 let mut bit_offset = *bit_offset_ref;
-                let read_bits = |data: &[u8], bit_offset: &mut usize, bits: usize| -> core::result::Result<u64, &'static str> {
+                let read_bits = |data: &[u8], bit_offset: &mut usize, bits: usize| -> core::result::Result<u128, &'static str> {
                     if *bit_offset + bits > data.len() * 8 {
                         return Err("EOF");
                     }
@@ -1213,32 +1296,37 @@ pub fn make_enum(input: TokenStream) -> TokenStream {
                         let byte_idx = *bit_offset / 8;
                         if bits == 8 {
                             *bit_offset += 8;
-                            return Ok(data[byte_idx] as u64);
+                            return Ok(data[byte_idx] as u128);
                         } else if bits == 16 {
                             *bit_offset += 16;
                             let mut buf = [0u8; 2];
                             buf.copy_from_slice(&data[byte_idx..byte_idx+2]);
-                            return Ok(u16::from_be_bytes(buf) as u64);
+                            return Ok(u16::from_be_bytes(buf) as u128);
                         } else if bits == 32 {
                             *bit_offset += 32;
                             let mut buf = [0u8; 4];
                             buf.copy_from_slice(&data[byte_idx..byte_idx+4]);
-                            return Ok(u32::from_be_bytes(buf) as u64);
+                            return Ok(u32::from_be_bytes(buf) as u128);
                         } else if bits == 64 {
                             *bit_offset += 64;
                             let mut buf = [0u8; 8];
                             buf.copy_from_slice(&data[byte_idx..byte_idx+8]);
-                            return Ok(u64::from_be_bytes(buf) as u64);
+                            return Ok(u64::from_be_bytes(buf) as u128);
+                        } else if bits == 128 {
+                            *bit_offset += 128;
+                            let mut buf = [0u8; 16];
+                            buf.copy_from_slice(&data[byte_idx..byte_idx+16]);
+                            return Ok(u128::from_be_bytes(buf));
                         }
                     }
                     
-                    let mut val: u64 = 0;
+                    let mut val: u128 = 0;
                     for i in 0..bits {
                         let current_bit = *bit_offset + i;
                         let byte_idx = current_bit / 8;
                         let bit_idx = 7 - (current_bit % 8);
                         let bit = (data[byte_idx] >> bit_idx) & 1;
-                        val = (val << 1) | (bit as u64);
+                        val = (val << 1) | (bit as u128);
                     }
                     *bit_offset += bits;
                     Ok(val)
@@ -1260,7 +1348,7 @@ pub fn make_enum(input: TokenStream) -> TokenStream {
                 };
 
                 let mut bit_offset = *bit_offset_ref;
-                let mut write_bits = |buffer: &mut alloc::vec::Vec<u8>, bit_offset: &mut usize, bits: usize, val: u64| {
+                let mut write_bits = |buffer: &mut alloc::vec::Vec<u8>, bit_offset: &mut usize, bits: usize, val: u128| {
                     if *bit_offset % 8 == 0 {
                         let byte_idx = *bit_offset / 8;
                         if bits == 8 {
@@ -1282,6 +1370,11 @@ pub fn make_enum(input: TokenStream) -> TokenStream {
                             while buffer.len() <= byte_idx + 7 { buffer.push(0); }
                             buffer[byte_idx..byte_idx+8].copy_from_slice(&(val as u64).to_be_bytes());
                             *bit_offset += 64;
+                            return;
+                        } else if bits == 128 {
+                            while buffer.len() <= byte_idx + 15 { buffer.push(0); }
+                            buffer[byte_idx..byte_idx+16].copy_from_slice(&val.to_be_bytes());
+                            *bit_offset += 128;
                             return;
                         }
                     }

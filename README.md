@@ -50,9 +50,9 @@ If there is padding or reserved bits/bytes in the stream that you need to ignore
 * **Conditionally skipping**: You can place `consume()` directives inside `if` blocks to skip bits only if a certain condition is met.
 
 ### 3. Dynamic Collections (`Vec`)
-Vectors can be dynamically sized based on fields that have already been parsed in the struct.
-* `Vec<u8>`: Parses until EOF or exhaustion.
-* `Vec<u8>; size_field`: Parses exactly `size_field` number of bytes. The identifier following the `;` references an earlier field.
+Vectors can contain `u8`, primitives (such as `u16`, `u32`), or any custom type implementing the `NetworkParse` trait.
+* `Vec<T>`: Unsized vector. Consumes elements until EOF (allowed only once, as the final parseable field).
+* `Vec<T>; count_expr`: Sized vector. Parses exactly `count_expr` number of items (or bytes for `u8`). The expression can be a literal or reference earlier parsed fields.
 
 ### 4. C Strings (`CStr`)
 Used for reading null-terminated strings from the byte stream.
